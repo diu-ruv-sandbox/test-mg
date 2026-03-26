@@ -1,0 +1,112 @@
+name: Build & Export ZIP
+
+on:
+  push:
+    branches:
+      - main
+
+jobs:
+  build-and-zip:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: 'npm'
+
+      - name: Install Dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Build Project
+        run: npm run build -- --base=./
+
+      - name: Install prerender tools
+        run: npm install --save-dev puppeteer serve --legacy-peer-deps
+
+      - name: Prerender index.html
+        run: |
+          node -e "
+          const { spawn } = require('child_process');
+          const puppeteer = require('puppeteer');
+          const fs = require('fs');
+          const path = require('path');
+
+          (async () => {
+            const server = spawn('npx', ['serve', 'dist', '-p', '3000', '--no-clipboard'], {
+              stdio: 'ignore',
+              detached: true
+            });
+            server.unref();
+
+            await new Promise(r => setTimeout(r, 3000));
+
+            const browser = await puppeteer.launch({
+              args: ['--no-sandbox', '--disable-setuid-sandbox']
+            });
+
+            const page = await browser.newPage();
+            await page.goto('http://localhost:3000', { waitUntil: 'networkidle0', timeout: 30000 });
+
+            // Scroll through page to trigger all animations
+            await page.evaluate(async () => {
+              await new Promise(resolve => {
+                let totalHeight = 0;
+                const distance = 100;
+                const timer = setInterval(() => {
+                  window.scrollBy(0, distance);
+                  totalHeight += distance;
+                  if (totalHeight >= document.body.scrollHeight) {
+                    clearInterval(timer);
+                    window.scrollTo(0, 0);
+                    resolve();
+                  }
+                }, 50);
+              });
+            });
+
+            await new Promise(r => setTimeout(r, 1000));
+
+            // Remove hidden animations - make all elements visible
+            await page.evaluate(() => {
+              document.querySelectorAll('[style*=\"opacity: 0\"]').forEach(el => {
+                el.style.opacity = '1';
+                el.style.transform = 'none';
+              });
+            });
+
+            let html = await page.content();
+
+            // Fix localhost URLs to relative paths
+            html = html.replace(/http:\/\/localhost:3000\//g, './');
+
+            // Remove all script tags to prevent React Router takeover
+            html = html.replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '');
+
+            fs.writeFileSync(path.join('dist', 'index.html'), html);
+            console.log('Prerendered index.html saved.');
+
+            await browser.close();
+            process.kill(-server.pid);
+          })().catch(e => { console.error(e); process.exit(1); });
+          "
+
+      - name: Create ZIP from dist/
+        run: |
+          cd dist
+          zip -r ../s3-export.zip .
+          cd ..
+
+      - name: Upload ZIP as Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Latest Build
+          files: s3-export.zip
+          make_latest: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
